@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nginx-distroless
+  labels:
+    app: nginx-distroless
+spec:
+  containers:
+    - name: nginx-distroless
+      image: kyos0109/nginx-distroless
+      ports:
+        - containerPort: 80
+          name: http
+      resources:
+        requests:
+          cpu: "100m"
+          memory: "64Mi"
+        limits:
+          cpu: "500m"
+          memory: "128Mi"
