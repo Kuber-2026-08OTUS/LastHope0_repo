@@ -1,0 +1,224 @@
+# 07_upgrade_workers — Обновление worker-нод до Kubernetes 1.37
+
+Документ описывает последовательное обновление worker-нод (`node2`, `node3`) с Kubernetes 1.36.x до **1.37.x** после успешного обновления master-ноды (`node1`).
+
+Процедура для worker-нод отличается от master: используется `kubeadm upgrade node`, а не `kubeadm upgrade apply`. Обновление выполняется **по одной ноде за раз**, чтобы не нарушить доступность workloads [citation:1][citation:2].
+
+---
+
+## Содержание
+
+- [1. Предварительные требования](#1-предварительные-требования)
+- [2. Определение целевой версии](#2-определение-целевой-версии)
+- [3. Обновление первой worker-ноды (node2)](#3-обновление-первой-worker-ноды-node2)
+- [4. Обновление второй worker-ноды (node3)](#4-обновление-второй-worker-ноды-node3)
+- [5. Финальная проверка](#5-финальная-проверка)
+- [6. Типовые проблемы](#6-типовые-проблемы)
+
+---
+
+## 1. Предварительные требования
+
+- Master-нода (`node1`) уже обновлена до **1.37.x** и находится в статусе `Ready`;
+- На worker-нодах отключён swap (обязательное требование `kubeadm upgrade`) [citation:1];
+- Настроен репозиторий пакетов Kubernetes `v1.37` (аналогично тому, как это делалось на master);
+- `kubectl` на `node1` работает и показывает кластер.
+
+Проверка:
+
+```bash
+kubectl get nodes
+```
+
+Ожидаемо: `node1` — `v1.37.x` `Ready`, `node2`/`node3` — `v1.36.x` `Ready`.
+
+> **Примечание:** kubelet на worker-нодах может быть на один минор младше apiserver (version skew policy), поэтому кратковременное нахождение `node2`/`node3` на 1.36 при control plane 1.37 допустимо [citation:8][citation:13].
+
+---
+
+## 2. Определение целевой версии
+
+На **каждой** worker-ноде (`node2`, `node3`) проверьте доступные версии `kubeadm` в репозитории 1.37:
+
+```bash
+sudo apt update
+sudo apt-cache madison kubeadm | grep 1.37
+```
+
+Пример вывода:
+
+```text
+kubeadm | 1.37.4-1.1 | https://pkgs.k8s.io/core:/stable:/v1.37/deb  Packages
+```
+
+Запомните номер (например, `1.37.4`). Далее в командах заменяйте `1.37.x` на выбранный патч.
+
+> Если репозиторий ещё указывает на `v1.36`, переключите его на `v1.37`:
+> ```bash
+> echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /' | sudo tee /etc/apt/sources.list.d/kubernetes.list
+> sudo apt update
+> ```
+
+---
+
+## 3. Обновление первой worker-ноды (node2)
+
+### 3.1. Вывод узла из планирования (на node1)
+
+```bash
+kubectl drain node2 --ignore-daemonsets --delete-emptydir-data
+```
+
+Флаг `--ignore-daemonsets` обязателен, так как DaemonSet-поды (Flannel, kube-proxy) не выселяются. `--delete-emptydir-data` позволяет продолжить, если есть поды с `emptyDir` [citation:1].
+
+После успешного drain узел `node2` получит статус `Ready,SchedulingDisabled`.
+
+### 3.2. Обновление kubeadm и kubectl (на node2)
+
+```bash
+sudo apt-mark unhold kubeadm kubectl
+sudo apt-get update
+sudo apt-get install -y kubeadm='1.37.*' kubectl='1.37.*'
+sudo apt-mark hold kubeadm kubectl
+```
+
+Замените `1.37.x` на выбранный патч (например, `1.37.4`). Официальная документация рекомендует обновлять `kubectl` вместе с `kubeadm`, чтобы он оставался в пределах допустимого version skew [citation:2].
+
+Проверка:
+
+```bash
+kubeadm version
+```
+
+### 3.3. Применение обновления конфигурации узла (на node2)
+
+```bash
+sudo kubeadm upgrade node
+```
+
+Эта команда скачивает актуальную конфигурацию kubelet из ConfigMap кластера и применяет её локально [citation:2][citation:10]. В отличие от master, **не** используется `kubeadm upgrade apply`.
+
+### 3.4. Обновление kubelet (на node2)
+
+```bash
+sudo apt-mark unhold kubelet
+sudo apt-get update
+sudo apt-get install -y kubelet='1.37.*'
+sudo apt-mark hold kubelet
+```
+
+Перезапуск kubelet:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
+```
+
+Проверка статуса:
+
+```bash
+systemctl status kubelet
+journalctl -xeu kubelet -n 30 --no-pager
+```
+
+### 3.5. Возврат узла в планирование (на node1)
+
+```bash
+kubectl uncordon node2
+```
+
+Проверка:
+
+```bash
+kubectl get nodes
+```
+
+`node2` должен быть `Ready` с версией `v1.37.x`.
+
+---
+
+## 4. Обновление второй worker-ноды (node3)
+
+Повторите шаги 3.1–3.5 для `node3`, заменив имя узла:
+
+```bash
+# на node1
+kubectl drain node3 --ignore-daemonsets --delete-emptydir-data
+
+# на node3
+echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /' | sudo tee /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+
+sudo apt-mark unhold kubeadm kubectl
+sudo apt-get update
+sudo apt-get install -y kubeadm='1.37.*' kubectl='1.37.*'
+sudo apt-mark hold kubeadm kubectl
+sudo kubeadm upgrade node
+
+sudo apt-mark unhold kubelet
+sudo apt-get install -y kubelet='1.37.*'
+sudo apt-mark hold kubelet
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
+
+# на node1
+kubectl uncordon node3
+```
+
+---
+
+## 5. Финальная проверка
+
+### Статус всех нод (на node1)
+
+```bash
+kubectl get nodes
+```
+
+Ожидаемый вывод:
+
+```text
+NAME     STATUS   ROLES           AGE   VERSION
+node1    Ready    control-plane   ...   v1.37.x
+node2    Ready    <none>          ...   v1.37.x
+node3    Ready    <none>          ...   v1.37.x
+```
+
+Все узлы должны быть `Ready`, версия — `v1.37.x` [citation:1].
+
+### Системные поды
+
+```bash
+kubectl get pods -n kube-system -o wide
+kubectl get pods -n kube-flannel -o wide
+```
+
+Все поды (`coredns`, `kube-proxy`, `kube-flannel-ds-*`) должны быть в статусе `Running`.
+
+### Версия kubelet на каждой ноде
+
+```bash
+# на node2 и node3
+kubelet --version
+```
+
+---
+
+## 6. Типовые проблемы
+
+| Проблема | Причина | Решение |
+|----------|---------|---------|
+| `[ERROR Swap]` | swap включён | `sudo swapoff -a`, закомментировать в `/etc/fstab` |
+| `kubelet` не запускается после обновления | CGroup v1 вместо v2 (в 1.37 `FailCgroupV1=true` по умолчанию) | Проверить `stat -fc %T /sys/fs/cgroup/`, при `tmpfs` — перезагрузиться с `systemd.unified_cgroup_hierarchy=1` [citation:4][citation:9] |
+| `kubeadm upgrade node` падает по таймауту | API-сервер недоступен с worker-ноды | Проверить `ping 192.168.1.101`, порт 6443, `kubectl get nodes` на master |
+| `drain` зависает | PodDisruptionBudget блокирует выселение | Дождаться или проверить PDB: `kubectl get pdb -A` |
+| `node` остаётся `NotReady` после `uncordon` | Flannel/kube-proxy не запустились | Проверить логи подов: `kubectl logs -n kube-flannel -l app=flannel` |
+
+---
+
+## После обновления всех нод
+
+Кластер полностью работает на Kubernetes **1.37.x**. Рекомендуется:
+- Проверить совместимость workloads с API 1.37 (deprecated API);
+- Обновить `crictl` до `v1.37.x`, если ещё не сделано;
+- Проверить логи `kube-proxy` на предмет предупреждений о deprecated-режимах (IPVS).
