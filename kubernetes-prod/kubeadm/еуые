@@ -1,0 +1,39 @@
+sudo kubeadm reset -f
+# Снять hold с пакетов, если они были зафиксированы
+sudo apt-mark unhold kubeadm kubelet kubectl
+
+# Удалить пакеты Kubernetes
+sudo apt-get purge -y kubeadm kubelet kubectl kubernetes-cni
+
+# Удалить containerd (если он больше не нужен)
+sudo apt-get purge -y containerd.io containerd
+
+# Удалить неиспользуемые зависимости
+sudo apt-get autoremove -y
+sudo rm -f /usr/local/bin/containerd /usr/local/bin/containerd-shim* /usr/local/bin/ctr
+sudo rm -f /usr/local/sbin/runc
+sudo rm -rf /usr/local/lib/systemd/system/containerd.service
+sudo systemctl daemon-reload
+# Kubernetes
+sudo rm -rf /etc/kubernetes
+sudo rm -rf /var/lib/kubelet
+sudo rm -rf /var/lib/etcd
+sudo rm -rf /var/run/kubernetes
+sudo rm -rf ~/.kube
+
+# CNI (обязательно, иначе при переустановке будет конфликт)
+sudo rm -rf /etc/cni/net.d
+sudo rm -rf /opt/cni/bin
+
+# containerd
+sudo rm -rf /etc/containerd
+sudo rm -rf /var/lib/containerd
+
+# Systemd drop-in для kubelet
+sudo rm -rf /etc/systemd/system/kubelet.service.d
+sudo iptables -F && sudo iptables -t nat -F && sudo iptables -t mangle -F && sudo iptables -X
+sudo ipvsadm --clear 2>/dev/null || true
+sudo rm -f /etc/apt/sources.list.d/kubernetes.list
+sudo rm -f /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+sudo apt-get update
+sudo reboot
